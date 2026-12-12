@@ -1,0 +1,197 @@
+<nav class="navbar navbar-dark" style="background:#003366;">
+  <div class="container-fluid px-3">
+    <div class="d-flex align-items-center w-100 gap-2 flex-wrap">
+
+      <a class="navbar-brand fw-bold me-2" href="/admin/home" style="white-space:nowrap;">
+        RNSIT Admin Panel
+      </a>
+
+      <a class="admin-nav-link {% if active_page=='home' %}active{% endif %}" href="/admin/home">Home</a>
+
+      {% if session.get("admin_role") == "super_admin" %}
+      <details class="admin-nav-menu">
+        <summary>Problems</summary>
+        <div class="admin-dropdown">
+          <a href="/admin/upload">Upload Problems</a>
+          <a href="/admin/problems">View Problems</a>
+        </div>
+      </details>
+      {% endif %}
+
+      <details class="admin-nav-menu">
+        <summary>Management</summary>
+        <div class="admin-dropdown">
+          {% if session.get("admin_role") == "super_admin" %}
+          <a href="/admin/admin-management">Admin Management</a>
+          {% endif %}
+          <a href="/admin/students">Student Management</a>
+          <a href="/admin/faculty-management">Faculty Management</a>
+        </div>
+      </details>
+
+      <details class="admin-nav-menu">
+        <summary>Projects</summary>
+        <div class="admin-dropdown">
+          <a href="/admin/teams">View Teams</a>
+          <a href="/admin/assignments">Faculty Assignment</a>
+          <a href="/dashboard">Dashboard</a>
+          <a href="/admin/notices">Notice Board</a>
+          {% if session.get("admin_role") == "super_admin" %}
+          <a href="/admin/project-settings">Project Settings</a>
+          {% endif %}
+          <a href="/admin/reports">{% if session.get("admin_role") == "super_admin" %}Reports{% else %}Department Reports{% endif %}</a>
+          <a href="/admin/evaluation-reports">{% if session.get("admin_role") == "super_admin" %}Evaluation Marks Reports{% else %}Department Evaluation Marks{% endif %}</a>
+        </div>
+      </details>
+
+      <details class="admin-nav-menu">
+        <summary>Submissions</summary>
+        <div class="admin-dropdown">
+          {% if session.get("admin_role") == "super_admin" %}
+          <a href="/admin/submission-settings">Submission Settings</a>
+          {% endif %}
+          <a href="/admin/project-status">Project Status</a>
+          {% if session.get("admin_role") == "super_admin" %}
+          <a href="/admin/report-submissions">Report Submissions</a>
+          {% endif %}
+        </div>
+      </details>
+
+      {% if session.get("admin_role") == "super_admin" %}
+      <details class="admin-nav-menu">
+        <summary>Evaluation</summary>
+        <div class="admin-dropdown">
+          <a href="/admin/evaluation-settings">Evaluation Settings</a>
+          <a href="/admin/evaluation-assignments">Evaluator Assignments</a>
+          <a href="/admin/evaluation-dashboard">Evaluation Dashboard</a>
+        </div>
+      </details>
+      {% endif %}
+
+      <div class="admin-nav-spacer"></div>
+
+      {% if session.get("admin_batches") %}
+      <form method="post" action="/admin/select-batch" class="admin-batch-form">
+        <span>View Batch:</span>
+        <select name="batch_id" onchange="this.form.submit()" aria-label="View Batch">
+          {% for b in session.get("admin_batches", []) %}
+          <option value="{{ b.id }}"
+            {% if session.get("admin_view_batch_id")|string == b.id|string %}selected{% endif %}>
+            {{ b.batch_name }} — {{ b.academic_year }}
+          </option>
+          {% endfor %}
+        </select>
+        <input type="hidden" name="next" value="{{ request.path }}">
+      </form>
+      {% endif %}
+
+      {% if session.get("admin_view_batch_status") and session.get("admin_view_batch_status") != "active" %}
+      <span class="badge bg-warning text-dark">READ-ONLY</span>
+      {% endif %}
+
+      <a class="btn btn-outline-light btn-sm" href="/admin/logout">Logout</a>
+    </div>
+  </div>
+</nav>
+
+<style>
+.admin-nav-link,
+.admin-nav-menu > summary {
+  color: rgba(255,255,255,.88);
+  text-decoration: none;
+  font-size: .94rem;
+  padding: .55rem .55rem;
+  border-radius: .3rem;
+  cursor: pointer;
+  white-space: nowrap;
+  list-style: none;
+}
+.admin-nav-link:hover,
+.admin-nav-menu > summary:hover,
+.admin-nav-link.active {
+  color: #fff;
+  background: rgba(255,255,255,.14);
+}
+.admin-nav-menu {
+  position: relative;
+}
+.admin-nav-menu > summary::-webkit-details-marker { display:none; }
+.admin-nav-menu > summary::after {
+  content: " ▾";
+  font-size: .72rem;
+}
+.admin-nav-menu { position: relative; }
+.admin-dropdown {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 3000;
+  min-width: 220px;
+  background: #fff;
+  border: 1px solid rgba(0,0,0,.15);
+  border-radius: .35rem;
+  box-shadow: 0 .5rem 1rem rgba(0,0,0,.15);
+  padding: .35rem 0;
+}
+.admin-dropdown a {
+  display:block;
+  padding: .55rem .85rem;
+  color:#212529;
+  text-decoration:none;
+  white-space:nowrap;
+}
+.admin-dropdown a:hover {
+  background:#f1f3f5;
+}
+.admin-nav-spacer { flex:1 1 auto; min-width:10px; }
+.admin-batch-form {
+  display:flex;
+  align-items:center;
+  gap:.35rem;
+  margin:0;
+}
+.admin-batch-form span {
+  color:#fff;
+  font-size:.82rem;
+  white-space:nowrap;
+}
+.admin-batch-form select {
+  min-width:180px;
+  max-width:230px;
+  height:32px;
+  border-radius:.3rem;
+  border:1px solid #ced4da;
+  padding:0 .5rem;
+}
+@media (max-width: 1200px) {
+  .admin-nav-spacer { display:none; }
+}
+@media (max-width: 900px) {
+  .admin-batch-form { width:100%; margin-top:.35rem; }
+  .admin-batch-form select { flex:1; max-width:none; }
+}
+</style>
+
+<script>
+document.addEventListener("DOMContentLoaded", function () {
+  const menus = document.querySelectorAll(".admin-nav-menu");
+  menus.forEach(function (menu) {
+    menu.addEventListener("toggle", function () {
+      if (menu.open) {
+        menus.forEach(function (other) {
+          if (other !== menu) other.removeAttribute("open");
+        });
+      }
+    });
+  });
+
+  document.addEventListener("click", function (event) {
+    if (!event.target.closest(".admin-nav-menu")) {
+      menus.forEach(function (menu) {
+        menu.removeAttribute("open");
+      });
+    }
+  });
+});
+</script>
+
