@@ -891,6 +891,7 @@ def ensure_evaluation_system():
         """)
         # Additional configurable evaluation fields (safe/idempotent migrations).
         for sql in [
+            "ALTER TABLE evaluation_schemes ADD COLUMN IF NOT EXISTS enabled BOOLEAN NOT NULL DEFAULT TRUE",
             "ALTER TABLE evaluation_presentations ADD COLUMN IF NOT EXISTS start_at TIMESTAMP NULL",
             "ALTER TABLE evaluation_presentations ADD COLUMN IF NOT EXISTS end_at TIMESTAMP NULL",
             "ALTER TABLE evaluation_presentations ADD COLUMN IF NOT EXISTS remarks_required BOOLEAN DEFAULT FALSE",
@@ -1021,7 +1022,7 @@ def get_selected_evaluation_scheme(cur, batch_id, scheme_id=None):
         execute(cur, "SELECT * FROM evaluation_schemes WHERE id=%s AND batch_id=%s", (scheme_id, batch_id))
     else:
         execute(cur, """
-            SELECT * FROM evaluation_schemes WHERE batch_id=%s
+            SELECT * FROM evaluation_schemes WHERE batch_id=%s AND COALESCE(enabled,TRUE)=TRUE
             ORDER BY CASE WHEN status='active' THEN 0 ELSE 1 END, id DESC LIMIT 1
         """, (batch_id,))
     return cur.fetchone()
@@ -1082,6 +1083,30 @@ def admin_evaluation_settings():
                         student_visibility=%s,show_criterion_marks=%s,show_remarks=%s,updated_at=CURRENT_TIMESTAMP WHERE id=%s AND batch_id=%s""",
                         (request.form["name"].strip(),request.form.get("description",""),request.form.get("evaluator_mode","single"),request.form.get("aggregation_mode","average"),request.form.get("marking_scope","team"),request.form.get("student_visibility","hidden"),request.form.get("show_criterion_marks")=='1',request.form.get("show_remarks")=='1',sid,batch_id))
                     con.commit(); flash("Evaluation scheme updated.")
+                elif action=="toggle_scheme":
+                    sid=int(request.form["scheme_id"]); enabled=request.form.get("enabled")=="1"
+                    execute(cur,"UPDATE evaluation_schemes SET enabled=%s,status=CASE WHEN %s THEN 'active' ELSE 'disabled' END,updated_at=CURRENT_TIMESTAMP WHERE id=%s AND batch_id=%s",(enabled,enabled,sid,batch_id))
+                    con.commit(); flash("Evaluation scheme enabled." if enabled else "Evaluation scheme disabled.")
+                elif action=="delete_scheme":
+                    sid=int(request.form["scheme_id"])
+                    execute(cur,"SELECT COUNT(*) AS n FROM evaluation_entries WHERE scheme_id=%s",(sid,))
+                    if int(cur.fetchone()['n'] or 0): raise ValueError("This scheme already contains marks. Disable it instead of deleting evaluation history.")
+                    execute(cur,"DELETE FROM evaluation_schemes WHERE id=%s AND batch_id=%s",(sid,batch_id)); con.commit(); flash("Evaluation scheme deleted.")
+                elif action=="delete_phase":
+                    pid=int(request.form['phase_id']); execute(cur,"SELECT COUNT(*) AS n FROM evaluation_entries WHERE phase_id=%s",(pid,))
+                    if int(cur.fetchone()['n'] or 0): raise ValueError("This phase contains marks and cannot be deleted. Lock it instead.")
+                    execute(cur,"DELETE FROM evaluation_phases WHERE id=%s AND scheme_id IN (SELECT id FROM evaluation_schemes WHERE batch_id=%s)",(pid,batch_id)); con.commit(); flash("Phase deleted.")
+                elif action=="delete_presentation":
+                    prid=int(request.form['presentation_id']); execute(cur,"SELECT COUNT(*) AS n FROM evaluation_entries WHERE presentation_id=%s",(prid,))
+                    if int(cur.fetchone()['n'] or 0): raise ValueError("This presentation contains marks and cannot be deleted.")
+                    execute(cur,"DELETE FROM evaluation_presentations WHERE id=%s AND phase_id IN (SELECT ph.id FROM evaluation_phases ph JOIN evaluation_schemes s ON s.id=ph.scheme_id WHERE s.batch_id=%s)",(prid,batch_id)); con.commit(); flash("Presentation deleted.")
+                elif action=="delete_criterion":
+                    cid=int(request.form['criterion_id']); execute(cur,"SELECT COUNT(*) AS n FROM evaluation_criterion_scores WHERE criterion_id=%s",(cid,))
+                    if int(cur.fetchone()['n'] or 0): raise ValueError("This criterion contains recorded marks and cannot be deleted.")
+                    execute(cur,"DELETE FROM evaluation_criteria WHERE id=%s AND presentation_id IN (SELECT p.id FROM evaluation_presentations p JOIN evaluation_phases ph ON ph.id=p.phase_id JOIN evaluation_schemes s ON s.id=ph.scheme_id WHERE s.batch_id=%s)",(cid,batch_id)); con.commit(); flash("Criterion deleted.")
+                elif action=="delete_rubric":
+                    rid=int(request.form['rubric_id']); execute(cur,"UPDATE evaluation_criterion_scores SET rubric_id=NULL WHERE rubric_id=%s",(rid,))
+                    execute(cur,"DELETE FROM evaluation_rubrics WHERE id=%s AND criterion_id IN (SELECT c.id FROM evaluation_criteria c JOIN evaluation_presentations p ON p.id=c.presentation_id JOIN evaluation_phases ph ON ph.id=p.phase_id JOIN evaluation_schemes s ON s.id=ph.scheme_id WHERE s.batch_id=%s)",(rid,batch_id)); con.commit(); flash("Rubric level deleted.")
                 elif action=="activate_scheme":
                     sid=int(request.form["scheme_id"])
                     execute(cur,"UPDATE evaluation_schemes SET status='draft' WHERE batch_id=%s",(batch_id,))
@@ -1345,6 +1370,125 @@ def admin_evaluation_export():
     if pg_pool: release_db_connection(con)
     else: con.close()
     return send_file(out,download_name=filename,as_attachment=True,mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+@app.route('/admin/evaluation-reports')
+def admin_evaluation_reports():
+    if not session.get('admin_logged_in') or session.get('admin_role') not in ('super_admin','admin'):
+        return redirect(url_for('admin'))
+    role=session.get('admin_role'); dept=session.get('admin_department') if role=='admin' else request.args.get('department','').strip()
+    con=db(); cur=con.cursor(); batch,batch_id=evaluation_batch_context(cur)
+    scheme=get_selected_evaluation_scheme(cur,batch_id,request.args.get('scheme_id')) if batch_id else None
+    filters={k:request.args.get(k,'').strip() for k in ('section','team_id','usn','phase_id','presentation_id','evaluator_id','status')}
+    filters['department']=dept or ''
+    where=['t.batch_id=%s']; params=[batch_id]
+    if scheme: where.append('e.scheme_id=%s'); params.append(scheme['id'])
+    if dept: where.append("COALESCE(tm.department,st.department,t.leader_department,'')=%s"); params.append(dept)
+    if filters['section']: where.append("COALESCE(tm.section,st.section,t.leader_section,'')=%s"); params.append(filters['section'])
+    if filters['team_id']: where.append('t.id=%s'); params.append(int(filters['team_id']))
+    if filters['usn']: where.append("COALESCE(tm.usn,st.usn,t.leader_usn,'') ILIKE %s"); params.append('%'+filters['usn']+'%')
+    if filters['phase_id']: where.append('e.phase_id=%s'); params.append(int(filters['phase_id']))
+    if filters['presentation_id']: where.append('e.presentation_id=%s'); params.append(int(filters['presentation_id']))
+    if filters['evaluator_id']: where.append('e.evaluator_id=%s'); params.append(int(filters['evaluator_id']))
+    if filters['status']: where.append("COALESCE(e.status,'pending')=%s"); params.append(filters['status'])
+    sql="""SELECT t.id team_id,t.team_name,p.title problem_title,COALESCE(tm.member_name,st.name,t.leader_name) student_name,COALESCE(tm.usn,st.usn,t.leader_usn) usn,COALESCE(tm.department,st.department,t.leader_department) department,COALESCE(tm.section,st.section,t.leader_section) section,ph.name phase,pr.name presentation,f.name evaluator,e.marks,e.status,e.remarks,e.submitted_at,CASE WHEN e.student_usn IS NULL THEN 'Team mark' ELSE 'Individual mark' END mark_scope FROM teams t JOIN problems p ON p.id=t.problem_id LEFT JOIN team_members tm ON tm.team_id=t.id LEFT JOIN students st ON st.usn=tm.usn LEFT JOIN evaluation_entries e ON e.team_id=t.id AND e.scheme_id=%s AND (e.student_usn IS NULL OR e.student_usn=tm.usn OR (tm.usn IS NULL AND e.student_usn=t.leader_usn)) LEFT JOIN evaluation_phases ph ON ph.id=e.phase_id LEFT JOIN evaluation_presentations pr ON pr.id=e.presentation_id LEFT JOIN faculty f ON f.id=e.evaluator_id WHERE """+' AND '.join(where)+" ORDER BY department,section,t.team_name,student_name,phase,presentation,evaluator"
+    execute(cur,sql,[scheme['id'] if scheme else -1]+params); rows=[dict(r) for r in cur.fetchall()]
+    execute(cur,'SELECT id,name FROM evaluation_schemes WHERE batch_id=%s ORDER BY id DESC',(batch_id,)); schemes=cur.fetchall()
+    execute(cur,"SELECT DISTINCT COALESCE(tm.department,st.department,t.leader_department) v FROM teams t LEFT JOIN team_members tm ON tm.team_id=t.id LEFT JOIN students st ON st.usn=tm.usn WHERE t.batch_id=%s AND COALESCE(tm.department,st.department,t.leader_department) IS NOT NULL ORDER BY 1",(batch_id,)); departments=[r['v'] for r in cur.fetchall()]
+    execute(cur,"SELECT DISTINCT COALESCE(tm.section,st.section,t.leader_section) v FROM teams t LEFT JOIN team_members tm ON tm.team_id=t.id LEFT JOIN students st ON st.usn=tm.usn WHERE t.batch_id=%s AND COALESCE(tm.section,st.section,t.leader_section) IS NOT NULL ORDER BY 1",(batch_id,)); sections=[r['v'] for r in cur.fetchall()]
+    execute(cur,'SELECT id,name FROM faculty ORDER BY name'); faculty=cur.fetchall(); phases=[]; presentations=[]
+    if scheme:
+        execute(cur,'SELECT id,name FROM evaluation_phases WHERE scheme_id=%s ORDER BY sort_order,id',(scheme['id'],)); phases=cur.fetchall()
+        execute(cur,'SELECT pr.id,pr.name,ph.name phase_name FROM evaluation_presentations pr JOIN evaluation_phases ph ON ph.id=pr.phase_id WHERE ph.scheme_id=%s ORDER BY ph.sort_order,pr.sort_order',(scheme['id'],)); presentations=cur.fetchall()
+    if pg_pool: release_db_connection(con)
+    else: con.close()
+    return render_template('admin_evaluation_reports.html',batch=batch,scheme=scheme,schemes=schemes,rows=rows,departments=departments,sections=sections,faculty=faculty,phases=phases,presentations=presentations,filters=filters,is_department_admin=(role=='admin'))
+
+@app.route('/admin/evaluation-reports/export')
+def admin_evaluation_reports_export():
+    if not session.get('admin_logged_in') or session.get('admin_role') not in ('super_admin','admin'): return redirect(url_for('admin'))
+    con=db(); cur=con.cursor(); batch,batch_id=evaluation_batch_context(cur); scheme=get_selected_evaluation_scheme(cur,batch_id,request.args.get('scheme_id')) if batch_id else None
+    if not scheme:
+        if pg_pool: release_db_connection(con)
+        else: con.close()
+        flash('Select an evaluation scheme first.'); return redirect(url_for('admin_evaluation_reports'))
+    role=session.get('admin_role'); dept=session.get('admin_department') if role=='admin' else request.args.get('department','').strip()
+    where=['t.batch_id=%s','e.scheme_id=%s']; params=[batch_id,scheme['id']]
+    if dept: where.append("COALESCE(tm.department,st.department,t.leader_department,'')=%s"); params.append(dept)
+    for key,col in [('section',"COALESCE(tm.section,st.section,t.leader_section)"),('team_id','t.id'),('phase_id','e.phase_id'),('presentation_id','e.presentation_id'),('evaluator_id','e.evaluator_id'),('status','e.status')]:
+        val=request.args.get(key,'').strip()
+        if val: where.append(col+'=%s'); params.append(int(val) if key in ('team_id','phase_id','presentation_id','evaluator_id') else val)
+    if request.args.get('usn','').strip(): where.append("COALESCE(tm.usn,st.usn,t.leader_usn,'') ILIKE %s"); params.append('%'+request.args['usn'].strip()+'%')
+    sql="""SELECT t.id team_id,t.team_name,p.title problem_title,COALESCE(tm.member_name,st.name,t.leader_name) student_name,COALESCE(tm.usn,st.usn,t.leader_usn) usn,COALESCE(tm.department,st.department,t.leader_department) department,COALESCE(tm.section,st.section,t.leader_section) section,ph.name phase,pr.name presentation,f.name evaluator,e.marks,e.status,e.remarks,e.submitted_at,CASE WHEN e.student_usn IS NULL THEN 'Team mark' ELSE 'Individual mark' END mark_scope FROM evaluation_entries e JOIN teams t ON t.id=e.team_id JOIN problems p ON p.id=t.problem_id LEFT JOIN team_members tm ON tm.team_id=t.id AND (e.student_usn IS NULL OR e.student_usn=tm.usn OR (tm.usn IS NULL AND e.student_usn=t.leader_usn)) LEFT JOIN students st ON st.usn=COALESCE(tm.usn,e.student_usn) LEFT JOIN evaluation_phases ph ON ph.id=e.phase_id LEFT JOIN evaluation_presentations pr ON pr.id=e.presentation_id JOIN faculty f ON f.id=e.evaluator_id WHERE """+' AND '.join(where)+" ORDER BY department,section,t.team_name,student_name,phase,presentation,evaluator"
+    execute(cur,sql,params); detail=pd.DataFrame([dict(r) for r in cur.fetchall()])
+    cols=['team_id','team_name','problem_title','student_name','usn','department','section','phase','presentation','evaluator','marks','status','remarks','submitted_at','mark_scope']
+    if detail.empty: detail=pd.DataFrame(columns=cols)
+    student=detail.groupby(['usn','student_name','department','section','team_name','mark_scope'],dropna=False).agg(evaluator_entries=('marks','count'),raw_evaluator_marks_total=('marks','sum')).reset_index() if not detail.empty else pd.DataFrame()
+    team_base=detail.drop_duplicates(subset=['team_id','phase','presentation','evaluator','marks','mark_scope']) if not detail.empty else detail
+    team=team_base.groupby(['team_id','team_name','department','section','problem_title','mark_scope'],dropna=False).agg(evaluator_entries=('marks','count'),raw_evaluator_marks_total=('marks','sum')).reset_index() if not detail.empty else pd.DataFrame()
+    out=io.BytesIO()
+    with pd.ExcelWriter(out,engine='openpyxl') as writer:
+        detail.to_excel(writer,index=False,sheet_name='Detailed Marks'); student.to_excel(writer,index=False,sheet_name='Student Summary'); team.to_excel(writer,index=False,sheet_name='Team Summary')
+        if not detail.empty:
+            detail.groupby(['department','section','mark_scope'],dropna=False).agg(evaluator_entries=('marks','count'),raw_evaluator_marks_total=('marks','sum')).reset_index().to_excel(writer,index=False,sheet_name='Branch-Section')
+            detail.groupby(['evaluator','mark_scope'],dropna=False).agg(evaluator_entries=('marks','count'),raw_evaluator_marks_total=('marks','sum')).reset_index().to_excel(writer,index=False,sheet_name='Evaluator Summary')
+            detail.groupby(['phase','presentation','mark_scope'],dropna=False).agg(evaluator_entries=('marks','count'),raw_evaluator_marks_total=('marks','sum')).reset_index().to_excel(writer,index=False,sheet_name='Phase-Presentation')
+    out.seek(0)
+    if pg_pool: release_db_connection(con)
+    else: con.close()
+    return send_file(out,download_name=f'evaluation_marks_{batch_id}_{scheme["id"]}.xlsx',as_attachment=True,mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+
+@app.route('/faculty/evaluation-grid', methods=['GET','POST'])
+def faculty_evaluation_grid():
+    if not session.get('faculty_id'): return redirect(url_for('faculty_login'))
+    fid=session['faculty_id']; con=db(); cur=con.cursor(); batch_id=get_active_batch_id(cur); scheme=get_selected_evaluation_scheme(cur,batch_id) if batch_id else None
+    if not scheme:
+        if pg_pool: release_db_connection(con)
+        else: con.close()
+        flash('No enabled active evaluation scheme is configured.'); return redirect(url_for('faculty_evaluations'))
+    if scheme.get('marking_scope') != 'team':
+        if pg_pool: release_db_connection(con)
+        else: con.close()
+        flash('Quick marks entry is available for team-marking schemes. Use individual evaluation for this scheme.'); return redirect(url_for('faculty_evaluations'))
+    phase_id=request.values.get('phase_id',''); presentation_id=request.values.get('presentation_id','')
+    if request.method=='POST':
+        try:
+            phase_id=int(request.form['phase_id']); presentation_id=request.form.get('presentation_id') or None
+            if presentation_id: presentation_id=int(presentation_id)
+            execute(cur,'SELECT locked,evaluation_mode,max_marks FROM evaluation_phases WHERE id=%s AND scheme_id=%s',(phase_id,scheme['id'])); ph=cur.fetchone()
+            if not ph or ph['locked']: raise ValueError('This phase is locked.')
+            max_marks=float(ph['max_marks'])
+            if ph['evaluation_mode']=='presentation':
+                execute(cur,'SELECT max_marks FROM evaluation_presentations WHERE id=%s AND phase_id=%s',(presentation_id,phase_id)); pr=cur.fetchone()
+                if not pr: raise ValueError('Select a valid presentation.')
+                max_marks=float(pr['max_marks'])
+            ids=[int(x) for x in request.form.getlist('team_ids')]
+            execute(cur,'SELECT t.id FROM teams t WHERE t.batch_id=%s AND t.id=ANY(%s) AND (EXISTS(SELECT 1 FROM team_faculty tf WHERE tf.team_id=t.id AND tf.faculty_id=%s) OR EXISTS(SELECT 1 FROM evaluation_team_evaluators ee WHERE ee.team_id=t.id AND ee.faculty_id=%s AND ee.scheme_id=%s))',(batch_id,ids,fid,fid,scheme['id']))
+            allowed=[r['id'] for r in cur.fetchall()]
+            for tid in allowed:
+                raw=request.form.get(f'marks_{tid}','').strip()
+                if not raw: continue
+                mark=float(raw)
+                if mark<0 or mark>max_marks: raise ValueError(f'Marks for team {tid} must be between 0 and {max_marks:g}.')
+                status='submitted' if request.form.get('submit_final')=='1' else 'draft'
+                execute(cur,"SELECT id FROM evaluation_entries WHERE scheme_id=%s AND phase_id=%s AND presentation_id IS NOT DISTINCT FROM %s AND team_id=%s AND evaluator_id=%s AND student_usn IS NULL",(scheme['id'],phase_id,presentation_id,tid,fid))
+                existing=cur.fetchone()
+                if existing:
+                    execute(cur,"UPDATE evaluation_entries SET marks=%s,status=%s,submitted_at=CASE WHEN %s='submitted' THEN CURRENT_TIMESTAMP ELSE NULL END,updated_at=CURRENT_TIMESTAMP WHERE id=%s",(mark,status,status,existing['id']))
+                else:
+                    execute(cur,"INSERT INTO evaluation_entries(scheme_id,phase_id,presentation_id,team_id,evaluator_id,student_usn,marks,status,submitted_at,updated_at) VALUES(%s,%s,%s,%s,%s,NULL,%s,%s,CASE WHEN %s='submitted' THEN CURRENT_TIMESTAMP ELSE NULL END,CURRENT_TIMESTAMP)",(scheme['id'],phase_id,presentation_id,tid,fid,mark,status,status))
+            con.commit(); flash('Marks saved for the selected teams.')
+        except Exception as ex: con.rollback(); flash(f'Could not save marks: {ex}')
+    execute(cur,'SELECT * FROM evaluation_phases WHERE scheme_id=%s ORDER BY sort_order,id',(scheme['id'],)); phases=cur.fetchall()
+    execute(cur,'SELECT pr.*,ph.name phase_name FROM evaluation_presentations pr JOIN evaluation_phases ph ON ph.id=pr.phase_id WHERE ph.scheme_id=%s ORDER BY ph.sort_order,pr.sort_order',(scheme['id'],)); presentations=cur.fetchall()
+    teams=[]
+    if phase_id:
+        try: pid=int(phase_id)
+        except: pid=0
+        execute(cur,"""SELECT t.id,t.team_name,t.leader_name,t.leader_department,t.leader_section,p.title problem_title,e.marks,e.status FROM teams t JOIN problems p ON p.id=t.problem_id LEFT JOIN evaluation_entries e ON e.team_id=t.id AND e.scheme_id=%s AND e.phase_id=%s AND e.presentation_id IS NOT DISTINCT FROM %s AND e.evaluator_id=%s AND e.student_usn IS NULL WHERE t.batch_id=%s AND (EXISTS(SELECT 1 FROM team_faculty tf WHERE tf.team_id=t.id AND tf.faculty_id=%s) OR EXISTS(SELECT 1 FROM evaluation_team_evaluators ee WHERE ee.team_id=t.id AND ee.faculty_id=%s AND ee.scheme_id=%s)) ORDER BY t.team_name""",(scheme['id'],pid,int(presentation_id) if presentation_id else None,fid,batch_id,fid,fid,scheme['id']))
+        teams=cur.fetchall()
+    if pg_pool: release_db_connection(con)
+    else: con.close()
+    return render_template('faculty_evaluation_grid.html',scheme=scheme,phases=phases,presentations=presentations,teams=teams,phase_id=str(phase_id),presentation_id=str(presentation_id))
 
 
 
