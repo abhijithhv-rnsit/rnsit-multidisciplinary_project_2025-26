@@ -2294,6 +2294,163 @@ def _admin_report_access():
     return False, None
 
 
+@app.route("/admin/evaluation-reports")
+def admin_evaluation_reports():
+    """Evaluation reports for Super Admin, or strictly department-scoped for Department Admin."""
+    allowed, dept_scope = _admin_report_access()
+    if not allowed:
+        flash("Access denied.")
+        return redirect(url_for("admin"))
+
+    con = db(); cur = con.cursor()
+    try:
+        batch = get_admin_view_batch(cur)
+        if not batch:
+            flash("No active batch is configured.")
+            return redirect(url_for("admin"))
+        batch_id = batch["id"]
+        execute(cur, "SELECT * FROM evaluation_schemes WHERE batch_id=%s ORDER BY id DESC", (batch_id,))
+        schemes = cur.fetchall()
+        scheme = get_selected_evaluation_scheme(cur, batch_id, request.args.get("scheme_id"))
+        filters = {k: request.args.get(k, "").strip() for k in
+                   ["department", "section", "team_id", "usn", "phase_id", "presentation_id", "evaluator_id", "status"]}
+        if dept_scope:
+            filters["department"] = dept_scope
+        rows = []
+        departments, sections, faculty, phases, presentations = [], [], [], [], []
+        if scheme:
+            where = ["t.batch_id=%s", "e.scheme_id=%s"]
+            params = [batch_id, scheme["id"]]
+            if dept_scope:
+                # Individual entries are visible only for students belonging to this department.
+                # Team-level entries are visible only when the team has a member from this department.
+                where.append("((e.student_usn IS NOT NULL AND COALESCE(s.department,tm_student.department,'')=%s) OR (e.student_usn IS NULL AND (COALESCE(t.leader_department,'')=%s OR EXISTS (SELECT 1 FROM team_members tm WHERE tm.team_id=t.id AND tm.department=%s))))")
+                params.extend([dept_scope, dept_scope, dept_scope])
+            elif filters["department"]:
+                where.append("COALESCE(s.department,tm_student.department,t.leader_department,'')=%s"); params.append(filters["department"])
+            if filters["section"]:
+                if dept_scope:
+                    where.append("((e.student_usn IS NOT NULL AND COALESCE(s.section,tm_student.section,'')=%s) OR (e.student_usn IS NULL AND (COALESCE(t.leader_section,'')=%s OR EXISTS (SELECT 1 FROM team_members tm WHERE tm.team_id=t.id AND tm.department=%s AND tm.section=%s))))")
+                    params.extend([filters["section"], filters["section"], dept_scope, filters["section"]])
+                else:
+                    where.append("COALESCE(s.section,tm_student.section,t.leader_section,'')=%s"); params.append(filters["section"])
+            if filters["team_id"]:
+                where.append("t.id=%s"); params.append(filters["team_id"])
+            if filters["usn"]:
+                where.append("COALESCE(e.student_usn,t.leader_usn,'') ILIKE %s"); params.append("%"+filters["usn"]+"%")
+            if filters["phase_id"]:
+                where.append("e.phase_id=%s"); params.append(filters["phase_id"])
+            if filters["presentation_id"]:
+                where.append("e.presentation_id=%s"); params.append(filters["presentation_id"])
+            if filters["evaluator_id"]:
+                where.append("e.evaluator_id=%s"); params.append(filters["evaluator_id"])
+            if filters["status"]:
+                where.append("e.status=%s"); params.append(filters["status"])
+            execute(cur, f"""SELECT t.id AS team_id,t.team_name,
+                COALESCE(s.name,CASE WHEN e.student_usn IS NULL THEN t.leader_name END) AS student_name,
+                COALESCE(e.student_usn,t.leader_usn) AS usn,
+                COALESCE(s.department,tm_student.department,t.leader_department) AS department,
+                COALESCE(s.section,tm_student.section,t.leader_section) AS section,
+                ph.name AS phase,pr.name AS presentation,f.name AS evaluator,e.marks,e.status,
+                CASE WHEN e.student_usn IS NULL THEN 'Team' ELSE 'Individual' END AS mark_scope,
+                e.remarks,e.id AS entry_id
+                FROM evaluation_entries e JOIN teams t ON t.id=e.team_id
+                LEFT JOIN students s ON s.usn=e.student_usn
+                LEFT JOIN team_members tm_student ON tm_student.usn=e.student_usn AND tm_student.team_id=t.id
+                JOIN evaluation_phases ph ON ph.id=e.phase_id
+                LEFT JOIN evaluation_presentations pr ON pr.id=e.presentation_id
+                LEFT JOIN faculty f ON f.id=e.evaluator_id
+                WHERE {' AND '.join(where)}
+                ORDER BY department,section,t.team_name,usn,ph.sort_order,pr.sort_order,f.name""", params)
+            rows = cur.fetchall()
+            if not dept_scope:
+                execute(cur, "SELECT DISTINCT COALESCE(department,'') AS department FROM students WHERE COALESCE(department,'')<>'' ORDER BY department")
+                departments = [r["department"] for r in cur.fetchall()]
+            execute(cur, "SELECT DISTINCT section FROM students WHERE section IS NOT NULL AND section<>''" + (" AND department=%s" if dept_scope else "") + " ORDER BY section", (dept_scope,) if dept_scope else ())
+            sections = [r["section"] for r in cur.fetchall()]
+            execute(cur, "SELECT id,name FROM faculty ORDER BY name")
+            faculty = cur.fetchall()
+            execute(cur, "SELECT id,name FROM evaluation_phases WHERE scheme_id=%s ORDER BY sort_order,id", (scheme["id"],))
+            phases = cur.fetchall()
+            execute(cur, "SELECT p.id,p.name,ph.name AS phase_name FROM evaluation_presentations p JOIN evaluation_phases ph ON ph.id=p.phase_id WHERE ph.scheme_id=%s ORDER BY ph.sort_order,p.sort_order", (scheme["id"],))
+            presentations = cur.fetchall()
+        return render_template("admin_evaluation_reports.html", batch=batch, schemes=schemes, scheme=scheme,
+            rows=rows, departments=departments, sections=sections, faculty=faculty, phases=phases,
+            presentations=presentations, filters=filters, is_department_admin=bool(dept_scope),
+            active_page="evaluation_reports")
+    finally:
+        if pg_pool: release_db_connection(con)
+        else: con.close()
+
+
+@app.route("/admin/evaluation-reports/export")
+def admin_evaluation_reports_export():
+    """Download evaluation detail and summaries using the same role and department scope as the report page."""
+    allowed, dept_scope = _admin_report_access()
+    if not allowed:
+        flash("Access denied.")
+        return redirect(url_for("admin"))
+    con = db(); cur = con.cursor()
+    try:
+        batch = get_admin_view_batch(cur)
+        if not batch:
+            flash("No active batch is configured.")
+            return redirect(url_for("admin_evaluation_reports"))
+        scheme = get_selected_evaluation_scheme(cur, batch["id"], request.args.get("scheme_id"))
+        if not scheme:
+            flash("No evaluation scheme is available for this batch.")
+            return redirect(url_for("admin_evaluation_reports"))
+        where = ["t.batch_id=%s", "e.scheme_id=%s"]
+        params = [batch["id"], scheme["id"]]
+        if dept_scope:
+            where.append("((e.student_usn IS NOT NULL AND COALESCE(s.department,tm_student.department,'')=%s) OR (e.student_usn IS NULL AND (COALESCE(t.leader_department,'')=%s OR EXISTS (SELECT 1 FROM team_members tm WHERE tm.team_id=t.id AND tm.department=%s))))")
+            params.extend([dept_scope, dept_scope, dept_scope])
+        elif request.args.get("department", "").strip():
+            where.append("COALESCE(s.department,tm_student.department,t.leader_department,'')=%s"); params.append(request.args["department"].strip())
+        for key, column in [("section", "COALESCE(s.section,tm_student.section,t.leader_section)"), ("team_id", "t.id"), ("phase_id", "e.phase_id"), ("presentation_id", "e.presentation_id"), ("evaluator_id", "e.evaluator_id"), ("status", "e.status")]:
+            value = request.args.get(key, "").strip()
+            if value:
+                where.append(f"{column}=%s"); params.append(value)
+        usn = request.args.get("usn", "").strip()
+        if usn:
+            where.append("COALESCE(e.student_usn,t.leader_usn,'') ILIKE %s"); params.append("%"+usn+"%")
+        condition = " AND ".join(where)
+        execute(cur, f"""SELECT t.id AS team_id,t.team_name,
+            COALESCE(s.name,CASE WHEN e.student_usn IS NULL THEN t.leader_name END) AS student_name,
+            COALESCE(e.student_usn,t.leader_usn) AS usn,COALESCE(s.department,tm_student.department,t.leader_department) AS department,
+            COALESCE(s.section,tm_student.section,t.leader_section) AS section,ph.name AS phase,pr.name AS presentation,
+            f.name AS evaluator,e.marks,e.status,CASE WHEN e.student_usn IS NULL THEN 'Team' ELSE 'Individual' END AS mark_scope,
+            e.remarks,e.submitted_at
+            FROM evaluation_entries e JOIN teams t ON t.id=e.team_id LEFT JOIN students s ON s.usn=e.student_usn LEFT JOIN team_members tm_student ON tm_student.usn=e.student_usn AND tm_student.team_id=t.id
+            JOIN evaluation_phases ph ON ph.id=e.phase_id LEFT JOIN evaluation_presentations pr ON pr.id=e.presentation_id
+            LEFT JOIN faculty f ON f.id=e.evaluator_id WHERE {condition}
+            ORDER BY department,section,t.team_name,usn,phase,presentation,evaluator""", params)
+        detailed = pd.DataFrame([dict(r) for r in cur.fetchall()])
+        if detailed.empty:
+            detailed = pd.DataFrame(columns=["team_id","team_name","student_name","usn","department","section","phase","presentation","evaluator","marks","status","mark_scope","remarks","submitted_at"])
+        team_summary = detailed.groupby(["team_id","team_name","department","section"], dropna=False).agg(entries=("marks","count"), marks_total=("marks","sum")).reset_index() if not detailed.empty else pd.DataFrame(columns=["team_id","team_name","department","section","entries","marks_total"])
+        student_rows = detailed[detailed["mark_scope"] == "Individual"] if not detailed.empty else detailed
+        student_summary = student_rows.groupby(["usn","student_name","department","section","team_name"], dropna=False).agg(entries=("marks","count"), marks_total=("marks","sum")).reset_index() if not student_rows.empty else pd.DataFrame(columns=["usn","student_name","department","section","team_name","entries","marks_total"])
+        branch_summary = detailed.groupby(["department","section"], dropna=False).agg(entries=("marks","count"), marks_total=("marks","sum")).reset_index() if not detailed.empty else pd.DataFrame(columns=["department","section","entries","marks_total"])
+        evaluator_summary = detailed.groupby("evaluator", dropna=False).agg(entries=("marks","count"), submitted=("status",lambda x: int((x=="submitted").sum())), marks_total=("marks","sum")).reset_index() if not detailed.empty else pd.DataFrame(columns=["evaluator","entries","submitted","marks_total"])
+        phase_summary = detailed.groupby(["phase","presentation"], dropna=False).agg(entries=("marks","count"), submitted=("status",lambda x: int((x=="submitted").sum())), marks_total=("marks","sum")).reset_index() if not detailed.empty else pd.DataFrame(columns=["phase","presentation","entries","submitted","marks_total"])
+        output = io.BytesIO()
+        with pd.ExcelWriter(output, engine="openpyxl") as writer:
+            detailed.to_excel(writer, index=False, sheet_name="Detailed Marks")
+            student_summary.to_excel(writer, index=False, sheet_name="Student Summary")
+            team_summary.to_excel(writer, index=False, sheet_name="Team Summary")
+            branch_summary.to_excel(writer, index=False, sheet_name="Branch Section")
+            evaluator_summary.to_excel(writer, index=False, sheet_name="Evaluator Summary")
+            phase_summary.to_excel(writer, index=False, sheet_name="Phase Presentation")
+        output.seek(0)
+        scope_name = "department" if dept_scope else "all_departments"
+        return send_file(output, download_name=f"evaluation_{scope_name}_{batch['academic_year']}.xlsx", as_attachment=True,
+            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    finally:
+        if pg_pool: release_db_connection(con)
+        else: con.close()
+
+
 @app.route('/admin/project-status')
 def admin_project_status():
     allowed, dept_scope = _admin_report_access()
