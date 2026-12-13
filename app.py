@@ -135,11 +135,14 @@ DATABASE_URL = os.environ.get("DATABASE_URL")
 # A threaded pool is required because each Gunicorn worker serves multiple
 # request threads. SimpleConnectionPool is not thread-safe.
 pg_pool = None
+_pg_pool_pid = None
+_pg_pool_lock = __import__("threading").RLock()
 _temp_pg_connections = set()
 _temp_pg_connections_lock = __import__("threading").Lock()
 
-if DATABASE_URL:
-    pg_pool = psycopg2.pool.ThreadedConnectionPool(
+
+def _new_pg_pool():
+    return psycopg2.pool.ThreadedConnectionPool(
         minconn=1,
         maxconn=10,
         dsn=DATABASE_URL,
@@ -152,18 +155,47 @@ if DATABASE_URL:
     )
 
 
+if DATABASE_URL:
+    # The module may be imported before Gunicorn forks workers. Each worker
+    # replaces the inherited pool before using it (see _ensure_process_pool).
+    pg_pool = _new_pg_pool()
+    _pg_pool_pid = os.getpid()
+
+
+def _ensure_process_pool():
+    """Ensure PostgreSQL sockets are owned by the current Gunicorn process."""
+    global pg_pool, _pg_pool_pid
+    if not DATABASE_URL:
+        return None
+    current_pid = os.getpid()
+    if pg_pool is not None and _pg_pool_pid == current_pid:
+        return pg_pool
+    with _pg_pool_lock:
+        if pg_pool is None or _pg_pool_pid != current_pid:
+            inherited_pool = pg_pool
+            pg_pool = None
+            if inherited_pool is not None:
+                try:
+                    inherited_pool.closeall()
+                except Exception:
+                    logging.warning("Could not close inherited PostgreSQL pool", exc_info=True)
+            pg_pool = _new_pg_pool()
+            _pg_pool_pid = current_pid
+    return pg_pool
+
+
 def release_db_connection(con):
-    """Safely release a PostgreSQL connection; discard closed/broken ones."""
+    """Return a healthy connection to this process's pool; discard broken ones."""
     if con is None:
         return
 
-    # Connections created as a temporary fallback are not members of pg_pool.
     with _temp_pg_connections_lock:
         is_temporary = id(con) in _temp_pg_connections
         if is_temporary:
             _temp_pg_connections.discard(id(con))
 
-    if is_temporary or not pg_pool:
+    pool = _ensure_process_pool()
+    if is_temporary or not pool:
         try:
             if not getattr(con, "closed", 1):
                 try:
@@ -175,10 +207,9 @@ def release_db_connection(con):
             logging.exception("Could not close temporary PostgreSQL connection")
         return
 
-    # psycopg2: closed == 0 means usable; non-zero means already closed.
     if getattr(con, "closed", 1):
         try:
-            pg_pool.putconn(con, close=True)
+            pool.putconn(con, close=True)
         except Exception:
             try:
                 con.close()
@@ -191,7 +222,7 @@ def release_db_connection(con):
     except Exception:
         logging.warning("PostgreSQL connection failed during rollback; discarding it", exc_info=True)
         try:
-            pg_pool.putconn(con, close=True)
+            pool.putconn(con, close=True)
         except Exception:
             try:
                 con.close()
@@ -200,7 +231,7 @@ def release_db_connection(con):
         return
 
     try:
-        pg_pool.putconn(con)
+        pool.putconn(con)
     except Exception:
         logging.exception("Could not return PostgreSQL connection; closing it")
         try:
@@ -209,36 +240,69 @@ def release_db_connection(con):
             pass
 
 
+def _check_pg_connection(conn):
+    """Detect stale/broken pooled sockets before handing them to a route."""
+    cur = None
+    try:
+        if getattr(conn, "closed", 1):
+            return False
+        cur = conn.cursor()
+        cur.execute("SELECT 1")
+        cur.fetchone()
+        return True
+    except Exception:
+        return False
+    finally:
+        if cur is not None:
+            try:
+                cur.close()
+            except Exception:
+                pass
+
+
 def db():
-    """Get a pooled PostgreSQL connection, with a tracked safe fallback."""
-    if pg_pool:
-        try:
-            conn = pg_pool.getconn()
-            if getattr(conn, "closed", 1):
-                try:
-                    pg_pool.putconn(conn, close=True)
-                except Exception:
-                    pass
-                conn = pg_pool.getconn()
-            conn.autocommit = False
-            return conn
-        except psycopg2.pool.PoolError as e:
-            # Keep the application responsive during short bursts. The fallback
-            # uses the same RealDictCursor contract and is always closed, never
-            # returned to the pool.
-            logging.warning("PostgreSQL pool exhausted; opening a temporary connection")
-            conn = psycopg2.connect(
-                DATABASE_URL,
-                cursor_factory=psycopg2.extras.RealDictCursor,
-                connect_timeout=15,
-                keepalives=1,
-                keepalives_idle=30,
-                keepalives_interval=10,
-                keepalives_count=3,
-            )
-            with _temp_pg_connections_lock:
-                _temp_pg_connections.add(id(conn))
-            return conn
+    """Get a process-local PostgreSQL connection; replace stale connections."""
+    pool = _ensure_process_pool()
+    if pool:
+        last_error = None
+        for attempt in range(2):
+            conn = None
+            try:
+                conn = pool.getconn()
+                if not _check_pg_connection(conn):
+                    raise psycopg2.OperationalError("Pooled PostgreSQL connection failed health check")
+                conn.autocommit = False
+                return conn
+            except psycopg2.pool.PoolError:
+                # Pool exhaustion: use a separately tracked connection which is
+                # always closed rather than returned to the pool.
+                logging.warning("PostgreSQL pool exhausted; opening a temporary connection")
+                conn = psycopg2.connect(
+                    DATABASE_URL,
+                    cursor_factory=psycopg2.extras.RealDictCursor,
+                    connect_timeout=15,
+                    keepalives=1,
+                    keepalives_idle=30,
+                    keepalives_interval=10,
+                    keepalives_count=3,
+                )
+                with _temp_pg_connections_lock:
+                    _temp_pg_connections.add(id(conn))
+                return conn
+            except Exception as exc:
+                last_error = exc
+                if conn is not None:
+                    try:
+                        pool.putconn(conn, close=True)
+                    except Exception:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                if attempt == 0:
+                    logging.warning("Discarded an unhealthy PostgreSQL connection; retrying once", exc_info=True)
+        raise last_error
+
     conn = sqlite3.connect("database.db")
     conn.row_factory = sqlite3.Row
     return conn
