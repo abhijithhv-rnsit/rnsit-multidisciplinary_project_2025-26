@@ -249,6 +249,9 @@ def _check_pg_connection(conn):
         cur = conn.cursor()
         cur.execute("SELECT 1")
         cur.fetchone()
+        # psycopg2 starts a transaction for the health-check SELECT when
+        # autocommit is disabled. End it before handing the connection out.
+        conn.rollback()
         return True
     except Exception:
         return False
@@ -271,7 +274,9 @@ def db():
                 conn = pool.getconn()
                 if not _check_pg_connection(conn):
                     raise psycopg2.OperationalError("Pooled PostgreSQL connection failed health check")
-                conn.autocommit = False
+                # Pooled connections use psycopg2's default autocommit=False.
+                # Do not assign autocommit here: the health check has just
+                # completed a transaction, and set_session would fail.
                 return conn
             except psycopg2.pool.PoolError:
                 # Pool exhaustion: use a separately tracked connection which is
