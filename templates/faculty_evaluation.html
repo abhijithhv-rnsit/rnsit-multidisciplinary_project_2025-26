@@ -1,7 +1,121 @@
 {% extends "faculty_base.html" %}
-
 {% block title %}Team Evaluation{% endblock %}
-
 {% block page_content %}
-<div class="container py-4"><h2>Evaluation — {{team.team_name}}</h2><p>{{ team.leader_department|department_label }} / {{team.leader_section}} · Scheme: {{scheme.name}}</p><div class="card p-4"><form method="post"><div class="row g-3"><div class="col-md-4"><label class="form-label">Phase</label><select name="phase_id" id="phase" class="form-select" required onchange="loadPresentations()">{% for p in phases %}<option value="{{p.id}}" data-mode="{{p.evaluation_mode}}">{{p.name}} — {{p.max_marks}} marks</option>{% endfor %}</select></div><div class="col-md-4" id="presentationWrap"><label class="form-label">Presentation</label><select name="presentation_id" id="presentation" class="form-select" onchange="showCriteria()"><option value="">Select</option>{% for p in presentations %}<option value="{{p.id}}" data-phase="{{p.phase_id}}">{{p.phase_name}} — {{p.name}} ({{p.max_marks}})</option>{% endfor %}</select></div><div class="col-md-4"><label class="form-label">Student</label><select name="student_usn" class="form-select" {% if scheme.marking_scope=='team' %}disabled{% endif %}><option value="">Team Marks</option>{% for m in members %}<option value="{{m.usn}}">{{m.name}} — {{m.usn}}</option>{% endfor %}</select></div></div><div id="criteriaBox" class="mt-4">{% for c in criteria %}<div class="criterion border rounded p-2 mb-2" data-presentation="{{c.presentation_id}}"><div class="row align-items-center"><div class="col-md-6"><b>{{c.name}}</b><div class="small text-muted">{{c.description or ''}}</div></div><div class="col-md-3"><input class="form-control criterion-mark" name="criterion_{{c.id}}" type="number" step="0.01" min="0" max="{{c.max_marks}}" placeholder="/{{c.max_marks}}"></div><div class="col-md-3">{% if c.rubric_enabled %}<select class="form-select" name="rubric_{{c.id}}"><option value="">Rubric</option>{% for r in rubrics if r.criterion_id==c.id %}<option value="{{r.id}}">{{r.level_name}} ({{r.min_marks}}-{{r.max_marks}})</option>{% endfor %}</select>{% endif %}</div></div></div>{% endfor %}</div><div class="row g-3 mt-2"><div class="col-md-3"><label class="form-label">Total Marks</label><input id="marks" name="marks" class="form-control" type="number" step="0.01" required></div><div class="col-md-9"><label class="form-label">Remarks</label><textarea name="remarks" class="form-control"></textarea></div></div><div class="mt-3"><button name="save" class="btn btn-secondary">Save Draft</button> <button name="submit_final" value="1" class="btn btn-primary">Submit Evaluation</button></div></form></div><div class="card p-4 mt-4"><h5>My Previous Entries</h5><table class="table table-sm"><tr><th>Phase</th><th>Presentation</th><th>Marks</th><th>Status</th><th>Remarks</th></tr>{% for e in entries %}<tr><td>{{e.phase_name}}</td><td>{{e.presentation_name or 'Phase Total'}}</td><td>{{e.marks}}</td><td>{{e.status}}</td><td>{{e.remarks or ''}}</td></tr>{% endfor %}</table></div></div><script>function loadPresentations(){let ph=document.getElementById('phase').value;let mode=document.querySelector('#phase option:checked').dataset.mode;document.getElementById('presentationWrap').style.display=mode==='presentation'?'block':'none';for(let o of document.querySelectorAll('#presentation option')){if(!o.value)o.style.display='block';else o.style.display=o.dataset.phase===ph?'block':'none';}showCriteria()}function showCriteria(){let p=document.getElementById('presentation').value;document.querySelectorAll('.criterion').forEach(x=>x.style.display=(x.dataset.presentation===p?'block':'none'));document.querySelectorAll('.criterion-mark').forEach(x=>x.oninput=calc);calc()}function calc(){let s=0;document.querySelectorAll('.criterion[style*="block"] .criterion-mark').forEach(x=>s+=parseFloat(x.value||0));if(document.querySelectorAll('.criterion[style*="block"]').length)document.getElementById('marks').value=s.toFixed(2)}loadPresentations();</script>
+<div class="container-fluid py-4">
+  <div class="d-flex flex-wrap justify-content-between align-items-start gap-2 mb-3">
+    <div>
+      <h2 class="mb-1">Evaluation — {{ team.team_name }}</h2>
+      <div class="text-muted">{{ team.leader_department|department_label }} / {{ team.leader_section }} · Scheme: {{ scheme.name }}</div>
+    </div>
+    <a href="{{ url_for('faculty_evaluations') }}" class="btn btn-outline-secondary">Back to Evaluations</a>
+  </div>
+
+  <div class="card shadow-sm mb-3">
+    <div class="card-body">
+      <form method="post" id="marksForm">
+        <div class="row g-3 mb-3">
+          <div class="col-md-4">
+            <label class="form-label fw-semibold" for="phase">Evaluation Phase</label>
+            <select name="phase_id" id="phase" class="form-select" required>
+              {% for p in phases %}<option value="{{ p.id }}" data-mode="{{ p.evaluation_mode }}" data-max="{{ p.max_marks }}" {% if p.id == default_phase_id %}selected{% endif %}>{{ p.name }} — {{ p.max_marks }} marks</option>{% endfor %}
+            </select>
+          </div>
+          <div class="col-md-5" id="presentationWrap">
+            <label class="form-label fw-semibold" for="presentation">Presentation</label>
+            <select name="presentation_id" id="presentation" class="form-select">
+              <option value="">Select presentation</option>
+              {% for p in presentations %}<option value="{{ p.id }}" data-phase="{{ p.phase_id }}" data-max="{{ p.max_marks }}" {% if p.id == default_presentation_id %}selected{% endif %}>{{ p.phase_name }} — {{ p.name }} ({{ p.max_marks }} marks)</option>{% endfor %}
+            </select>
+          </div>
+          <div class="col-md-3 d-flex align-items-end">
+            <div class="small text-muted">Enter marks for each student in one table. Blank rows are skipped when saving.</div>
+          </div>
+        </div>
+
+        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+          <h5 class="mb-0">Student-wise Marks Entry</h5>
+          <input type="search" id="studentSearch" class="form-control" style="max-width:280px" placeholder="Search name or USN">
+        </div>
+        <div class="table-responsive">
+          <table class="table table-bordered table-hover align-middle" id="marksTable">
+            <thead class="table-light">
+              <tr>
+                <th style="min-width:55px">Sl.</th>
+                <th style="min-width:220px">Student Name</th>
+                <th style="min-width:150px">USN</th>
+                {% for c in criteria %}<th class="criterion-col" data-presentation="{{ c.presentation_id }}" style="min-width:130px">{{ c.name }} <span class="text-muted small">/{{ c.max_marks }}</span></th>{% endfor %}
+                <th class="plain-marks-col" style="min-width:130px">Marks <span class="text-muted small" id="maxMarksLabel"></span></th>
+                <th style="min-width:190px">Remarks</th>
+                <th style="min-width:95px">Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for m in members %}
+              {% set ns = namespace(entry=None) %}
+              {% for e in entries %}
+                {% if e.student_usn == (m.usn or none) and e.phase_id == default_phase_id and e.presentation_id == default_presentation_id %}{% set ns.entry = e %}{% endif %}
+              {% endfor %}
+              <tr class="student-row" data-search="{{ (m.name or '')|lower }} {{ (m.usn or '')|lower }}">
+                <td>{{ loop.index }}</td>
+                <td class="fw-semibold">{{ m.name }}</td>
+                <td><span class="text-nowrap">{{ m.usn or 'TEAM' }}</span><input type="hidden" name="student_usn" value="{{ m.usn or '' }}"></td>
+                {% for c in criteria %}
+                  {% set score_ns = namespace(value='') %}
+                  {% if ns.entry %}
+                    {% for sc in criterion_scores %}{% if sc.entry_id == ns.entry.id and sc.criterion_id == c.id %}{% set score_ns.value = sc.marks %}{% endif %}{% endfor %}
+                  {% endif %}
+                  <td class="criterion-col" data-presentation="{{ c.presentation_id }}">
+                    <input class="form-control form-control-sm criterion-input" type="number" step="0.01" min="0" max="{{ c.max_marks }}" name="criterion__{{ m.usn or 'team' }}__{{ c.id }}" value="{{ score_ns.value }}" placeholder="/{{ c.max_marks }}" data-max="{{ c.max_marks }}">
+                  </td>
+                {% endfor %}
+                <td class="plain-marks-col"><input class="form-control form-control-sm marks-input" type="number" step="0.01" min="0" name="marks" value="{{ ns.entry.marks if ns.entry and not criteria else '' }}" placeholder="Enter marks"></td>
+                <td><input class="form-control form-control-sm" type="text" name="remarks" value="{{ ns.entry.remarks if ns.entry else '' }}" placeholder="Optional remarks"></td>
+                <td>{% if ns.entry %}<span class="badge {{ 'bg-success' if ns.entry.status == 'submitted' else 'bg-secondary' }}">{{ ns.entry.status|title }}</span>{% else %}<span class="badge bg-warning text-dark">Not entered</span>{% endif %}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mt-3">
+          <div class="small text-muted" id="rowCount">{{ members|length }} student(s)</div>
+          <div class="d-flex gap-2">
+            <button type="submit" name="save_draft" value="1" class="btn btn-outline-secondary">Save All as Draft</button>
+            <button type="submit" name="submit_final" value="1" class="btn btn-primary" onclick="return confirm('Submit marks for all rows with entered marks? Submitted entries may be locked from further editing.');">Submit Marks</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="card shadow-sm">
+    <div class="card-body">
+      <h5 class="mb-3">My Previous Entries</h5>
+      <div class="table-responsive"><table class="table table-sm table-striped mb-0">
+        <thead><tr><th>Student USN</th><th>Phase</th><th>Presentation</th><th>Marks</th><th>Status</th><th>Remarks</th></tr></thead>
+        <tbody>{% for e in entries %}<tr><td>{{ e.student_usn or 'Team' }}</td><td>{{ e.phase_name }}</td><td>{{ e.presentation_name or 'Phase Total' }}</td><td>{{ e.marks }}</td><td>{{ e.status|title }}</td><td>{{ e.remarks or '' }}</td></tr>{% else %}<tr><td colspan="6" class="text-muted text-center">No previous entries.</td></tr>{% endfor %}</tbody>
+      </table></div>
+    </div>
+  </div>
+</div>
+<script>
+(function(){
+  const phase=document.getElementById('phase'), presentation=document.getElementById('presentation');
+  const wrap=document.getElementById('presentationWrap'), maxLabel=document.getElementById('maxMarksLabel');
+  function refresh(){
+    const selectedPhase=phase.value, mode=phase.options[phase.selectedIndex]?.dataset.mode;
+    wrap.style.display=mode==='presentation'?'block':'none';
+    let firstVisible='';
+    [...presentation.options].forEach(o=>{if(!o.value){o.hidden=false;return;} o.hidden=o.dataset.phase!==selectedPhase; if(!o.hidden&&!firstVisible)firstVisible=o.value;});
+    if(presentation.value && presentation.selectedOptions[0]?.hidden) presentation.value=firstVisible;
+    const pid=presentation.value;
+    document.querySelectorAll('.criterion-col').forEach(el=>el.style.display=(el.dataset.presentation===pid?'table-cell':'none'));
+    const hasCriteria=[...document.querySelectorAll('.criterion-col')].some(el=>el.dataset.presentation===pid);
+    document.querySelectorAll('.plain-marks-col').forEach(el=>el.style.display=hasCriteria?'none':'table-cell');
+    maxLabel.textContent=mode==='presentation'?(presentation.selectedOptions[0]?.dataset.max?'/'+presentation.selectedOptions[0].dataset.max:''):(phase.options[phase.selectedIndex]?.dataset.max?'/'+phase.options[phase.selectedIndex].dataset.max:'');
+  }
+  phase.addEventListener('change',refresh); presentation.addEventListener('change',refresh); refresh();
+  document.getElementById('studentSearch').addEventListener('input',function(){const q=this.value.toLowerCase();document.querySelectorAll('.student-row').forEach(r=>r.style.display=r.dataset.search.includes(q)?'':'none');});
+  document.querySelectorAll('.criterion-input').forEach(input=>input.addEventListener('input',function(){const max=Number(this.dataset.max); if(this.value!==''&&(Number(this.value)<0||Number(this.value)>max))this.setCustomValidity('Enter a value between 0 and '+max);else this.setCustomValidity('');}));
+})();
+</script>
 {% endblock %}
