@@ -56,16 +56,17 @@
         </div>
       </details>
 
-      {% if session.get("admin_role") == "super_admin" %}
       <details class="admin-nav-menu">
         <summary>Evaluation</summary>
         <div class="admin-dropdown">
+          {% if session.get("admin_role") == "super_admin" %}
           <a href="/admin/evaluation-settings">Evaluation Settings</a>
           <a href="/admin/evaluation-assignments">Evaluator Assignments</a>
           <a href="/admin/evaluation-dashboard">Evaluation Dashboard</a>
+          {% endif %}
+          <a href="/admin/evaluation-reports">Evaluation Reports</a>
         </div>
       </details>
-      {% endif %}
 
       <div class="admin-nav-spacer"></div>
 
