@@ -5,14 +5,14 @@
 {% block page_content %}
 <div class="d-flex justify-content-between align-items-center mb-3">
   <div>
-    <h3 class="mb-1">Team Evaluations</h3>
+    <h3 class="mb-1">Assigned Team Evaluations</h3>
     {% if scheme %}
       <div class="text-muted">Current Evaluation Scheme: <strong>{{ scheme.name }}</strong></div>
     {% else %}
       <div class="text-muted">No evaluation scheme has been configured for the active batch yet.</div>
     {% endif %}
   </div>
-<a class="btn btn-success" href="{{ url_for('faculty_evaluation_grid') }}">Quick / Bulk Marks Entry</a>
+
 </div>
 
 {% if teams %}
@@ -41,7 +41,7 @@
         <td>
           {% if scheme %}
             <a href="/faculty/evaluation/{{ team.team_id }}" class="btn btn-primary btn-sm">
-              Evaluate
+              Enter Marks
             </a>
           {% else %}
             <span class="text-muted">Scheme not configured</span>
